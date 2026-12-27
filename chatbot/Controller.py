@@ -49,6 +49,14 @@ EXAMPLES = {
         "summary": "개인 회원 — 관심 공고 저장 (action: BOOKMARK_ADD)",
         "value": {"role": "PERSONAL", "message": "넥스트소프트 결제 서버 공고 관심 등록해 줘", "history": []},
     },
+    "개인_면접제안": {
+        "summary": "개인 회원 — 지원 상태로 좁혀 보기 (action: MY_APPLICATIONS)",
+        "value": {"role": "PERSONAL", "message": "면접 제안 온 곳 있어?", "history": []},
+    },
+    "개인_면접기록": {
+        "summary": "개인 회원 — 모의 면접 기록 (action: MY_INTERVIEWS)",
+        "value": {"role": "PERSONAL", "message": "내 면접 기록 보여 줘", "history": []},
+    },
     "개인_마감임박": {
         "summary": "개인 회원 — 마감이 가까운 공고 (action: CLOSING_POSTINGS)",
         "value": {"role": "PERSONAL", "message": "마감 임박 공고 알려 줘", "history": []},

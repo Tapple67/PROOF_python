@@ -47,6 +47,7 @@ class Menu(str, Enum):
     COVER_LETTER = "COVER_LETTER"  # 자소서 첨삭
     MY_DOCUMENTS = "MY_DOCUMENTS"  # 내 자료
     APPLICATIONS = "APPLICATIONS"  # 지원 내역
+    INTERVIEW = "INTERVIEW"  # 모의 면접
     COMPANY_HOME = "COMPANY_HOME"  # 채용 홈
     POSTING_NEW = "POSTING_NEW"  # 공고 등록
     APPLICANTS = "APPLICANTS"  # 지원자
@@ -59,6 +60,7 @@ MENUS: dict[UserRole, dict[Menu, str]] = {
         Menu.COVER_LETTER: "자소서 첨삭",
         Menu.MY_DOCUMENTS: "내 자료",
         Menu.APPLICATIONS: "지원 내역",
+        Menu.INTERVIEW: "모의 면접",
     },
     UserRole.COMPANY: {
         Menu.COMPANY_HOME: "채용 홈",
@@ -77,6 +79,7 @@ class Action(str, Enum):
     BOOKMARK_DELETE = "BOOKMARK_DELETE"  # 관심 공고에서 빼기 (위와 같음)
     CLOSING_POSTINGS = "CLOSING_POSTINGS"  # 마감이 가까운 공고
     CLOSING_BOOKMARKS = "CLOSING_BOOKMARKS"  # 관심 공고 중 마감이 가까운 공고
+    MY_INTERVIEWS = "MY_INTERVIEWS"  # 내 모의 면접 기록
     MY_POSTINGS = "MY_POSTINGS"  # (기업) 우리 회사 공고 목록
     POSTING_APPLICANTS = "POSTING_APPLICANTS"  # (기업) 우리 회사 공고의 지원자 목록
     NEW_APPLICANTS = "NEW_APPLICANTS"  # (기업) 새 지원자가 있는 공고
@@ -86,7 +89,8 @@ class Action(str, Enum):
 ACTIONS: dict[UserRole, dict[Action, str]] = {
     UserRole.PERSONAL: {
         Action.SEARCH_POSTINGS: "게시 중인 공고 찾기. 예: \"백엔드 신입 공고 찾아 줘\", \"넥스트소프트 공고 있어?\"",
-        Action.MY_APPLICATIONS: "내가 지원한 공고와 상태 보기. 예: \"내가 지원한 공고 상태 알려 줘\"",
+        Action.MY_APPLICATIONS: "내가 지원한 공고와 상태 보기. 예: \"내가 지원한 공고 상태 알려 줘\", \"면접 제안 온 곳 있어?\", \"서류 검토 중인 곳 보여 줘\"",
+        Action.MY_INTERVIEWS: "내가 한 모의 면접 기록과 결과 보기. 예: \"내 면접 기록 보여 줘\", \"지난번 모의 면접 결과 보여 줘\"",
         Action.MY_BOOKMARKS: "내가 저장한 관심 공고 보기. 예: \"관심 공고 보여 줘\"",
         Action.BOOKMARK_ADD: "공고를 관심 공고로 저장하기. 예: \"넥스트소프트 결제 서버 공고 관심 등록해 줘\", \"이 공고 저장해 줘\"",
         Action.BOOKMARK_DELETE: "관심 공고에서 빼기. 예: \"지오매틱스 공고 관심에서 빼 줘\", \"관심 해제해 줘\"",
@@ -113,8 +117,11 @@ POSTING_ACTIONS = {
 }
 # 검색어에 섞이면 공고를 못 찾게 하는 말
 KEYWORD_FILLERS = {"공고", "채용", "채용공고"}
+# 지원 상태 이름 (Spring ChatActionService.statusLabel 과 같은 말)
+APPLICATION_STATUSES = ("지원 완료", "서류 검토", "면접 제안")
 # 작업 이름과 같은 말이라 그 작업에서만 빼는 말 (기업은 "마감"으로 공고를 찾으므로 공통으로 빼지 않음)
 ACTION_FILLERS = {
+    Action.MY_APPLICATIONS: {"지원", "내역", "상태", "중", "중인"},
     Action.CLOSING_POSTINGS: {"마감", "임박"},
     Action.CLOSING_BOOKMARKS: {"마감", "임박", "관심"},
     Action.NEW_APPLICANTS: {"새", "신규", "지원자"},
@@ -262,6 +269,19 @@ def pick_action(role: UserRole, result: _LLMChat) -> ChatAction | None:
         return None
     if action not in ACTIONS[role]:
         return None
+    if action == Action.MY_APPLICATIONS:
+        # 지원 상태·회사·제목 낱말로만 좁혀요 (지원 내역에는 직무 칸이 없어 직무도 제목에서 찾음)
+        text = f"{result.keyword} {result.job_category}"
+        statuses: list[str] = []
+        for status in APPLICATION_STATUSES:
+            # "서류 검토 중", "서류검토중"처럼 와도 상태 이름만 남겨요
+            text, found = re.subn(status.replace(" ", r"\s*") + r"\S*", " ", text)
+            if found:
+                statuses.append(status)
+        fillers = KEYWORD_FILLERS | ACTION_FILLERS[action]
+        words = [w for w in text.split() if w not in fillers]
+        keyword = " ".join([*dict.fromkeys(words), *statuses])[:MAX_KEYWORD]
+        return ChatAction(name=action, args=ActionArgs(keyword=keyword))
     if action not in POSTING_ACTIONS:
         return ChatAction(name=action, args=ActionArgs())  # 공고를 찾지 않는 작업은 조건을 쓰지 않음
 
@@ -304,11 +324,18 @@ def to_response(role: UserRole, result: _LLMChat) -> ChatResponse:
         if menu in allowed and all(m.menu != menu for m in menus):
             menus.append(MenuLink(menu=menu, label=allowed[menu]))
 
+    action = pick_action(role, result)
+    # Gemini 가 모의 면접을 안내하고도 버튼을 빠뜨릴 때가 있어 직접 넣어요
+    interview = Menu.INTERVIEW
+    if action is None and interview in allowed and allowed[interview] in answer:
+        if all(m.menu != interview for m in menus):
+            menus.insert(0, MenuLink(menu=interview, label=allowed[interview]))
+
     return ChatResponse(
         answer=answer,
         suggestions=suggestions[:MAX_SUGGESTIONS],
         menus=menus[:MAX_MENUS],
-        action=pick_action(role, result),
+        action=action,
     )
 
 
