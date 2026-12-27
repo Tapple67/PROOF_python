@@ -111,21 +111,21 @@ def recommend_postings(version_ids: list[int], exclude_posting_ids: list[int] | 
         with ThreadPoolExecutor(max_workers=min(JUDGE_WORKERS, len(pending))) as pool:
             outcomes = list(pool.map(judge, pending))      # 공고를 스레드로 판단함수에 돌림 그걸 리스트로 저장
     else:
-        outcomes = []
+        outcomes = []                                      # 아니면 빈 리스트
 
-    with psycopg.connect(DATABASE_URL) as conn:
-        results = list(saved_results)
-        for (posting, _, _), (outcome, error) in zip(pending, outcomes):
-            posting_id, posting_version, _ = posting
+    with psycopg.connect(DATABASE_URL) as conn:            #DB 연결해주고
+        results = list(saved_results)                      # 저장된 요약을 리스트로 복사
+        for (posting, _, _), (outcome, error) in zip(pending, outcomes):      #zip에서 꺼내서 괄호에 맞게 부여
+            posting_id, posting_version, _ = posting                          #언패킹
 
-            if outcome is None:
+            if outcome is None:    #none이면  save_analysis저장 함수로 저장
                 save_analysis(
                     conn, user_id, recommendation_id, version_ids, posting_id,
                     posting_version, "FAILED", "RETRIEVE", error=str(error)[:500],
                 )
                 continue
 
-            rows, matched, evaluated, match_rate = outcome
+            rows, matched, evaluated, match_rate = outcome   # 언패킹
             analysis_id = save_analysis(
                 conn, user_id, recommendation_id, version_ids, posting_id,
                 posting_version, "DONE", "DONE", matched, evaluated, match_rate,
