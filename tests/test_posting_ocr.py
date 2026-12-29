@@ -4,10 +4,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import ocr.Controller as controller
+from feedback.Controller import verify_internal_key
 from ocr.Service import PostingExtraction, _PostingLLMResult, normalize_posting
 
 app = FastAPI()
 app.include_router(controller.router)
+# .env에 내부 키가 있어도 같은 결과가 나오게 키 검사는 빼고 본다
+app.dependency_overrides[verify_internal_key] = lambda: None
 client = TestClient(app)
 URL = "/ocr/posting"
 

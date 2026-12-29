@@ -1,5 +1,6 @@
 """모의 면접 — AI 답을 그대로 믿지 않고 확인하는지 본다. (DB · Gemini · 임베딩 모델 없이)"""
 
+import asyncio
 import json
 import sys
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from fastapi.testclient import TestClient
 from core.gemini import GeminiError
 from interview import Repository, Service
 from interview.Controller import router
-from interview.import_questions import load_rows, to_row
+from interview.import_questions import embedding_text, load_rows, to_row
 from interview.Service import FoundKeyword, GradedPoint, JudgedPoint
 
 app = FastAPI()
@@ -63,6 +64,11 @@ def test_빈_값이나_겹치는_id는_등록하지_않는다(tmp_path):
         load_rows(path)
 
 
+def test_벡터는_기술과_질문과_채점_기준으로_만든다():
+    row = to_row({"id": "A", "technology": "JPA", "question": "[JPA] 질문?", "answer": "답", "keywords": ["기준1", "기준2"]})
+    assert embedding_text(row) == "JPA: 질문? 기준1, 기준2"
+
+
 # ---- 키워드
 def test_자료에_있는_문장과_준비된_기술만_남긴다():
     items = [
@@ -89,8 +95,76 @@ def test_기술마다_돌아가며_고르고_모자라면_있는_만큼만_고�
         {"id": id, "question": "질문", "key_points": []} for id in questions[technology]])
     groups = Service.group_by_technology([found("JPA", "JPA", "JPA"), found("Redis", "Redis", "Redis")], "")
 
-    assert [k.technology for k, _ in Service.pick_questions(groups, 2)] == ["JPA", "Redis"]
-    assert sorted(q["id"] for _, q in Service.pick_questions(groups, 10)) == [1, 2, 3]
+    # 첫 번째 후보는 가장 가까운 질문이고, 다른 자리의 첫 번째 후보는 들어가지 않는다.
+    def ids(count):
+        return [(k.technology, [q["id"] for q in found]) for k, found in Service.pick_questions(groups, count, set())]
+
+    assert ids(2) == [("JPA", [1, 2]), ("Redis", [3])]
+    assert ids(10) == [("JPA", [1]), ("Redis", [3]), ("JPA", [2])]
+
+
+def test_후보는_정해진_개수까지만_준다(monkeypatch):
+    fake_model = SimpleNamespace(encode_query=lambda text: text)
+    monkeypatch.setitem(sys.modules, "embedding.service.utils", SimpleNamespace(model=fake_model))
+    monkeypatch.setattr(Repository, "find_questions", lambda technology, vector: [
+        {"id": id, "question": "질문", "key_points": []} for id in range(20)])
+    [(_, candidates)] = Service.pick_questions({"JPA": [found("JPA", "JPA", "JPA")]}, 1, set())
+    assert [q["id"] for q in candidates] == list(range(Service.CANDIDATE_COUNT))
+
+
+def test_최근에_받은_질문은_다른_질문이_모자랄_때만_쓴다(monkeypatch):
+    fake_model = SimpleNamespace(encode_query=lambda text: text)
+    monkeypatch.setitem(sys.modules, "embedding.service.utils", SimpleNamespace(model=fake_model))
+    monkeypatch.setattr(Repository, "find_questions", lambda technology, vector: [
+        {"id": id, "question": "질문", "key_points": []} for id in [1, 2, 3, 4]])
+    [(_, candidates)] = Service.pick_questions({"JPA": [found("JPA", "JPA", "JPA")]}, 1, {1, 3})
+    assert [q["id"] for q in candidates] == [2, 4, 1, 3]
+
+
+@pytest.mark.parametrize(("text", "usable"), [
+    ("캐시를 쓰셨을 텐데, 어떻게 지우나요?", False),
+    ("장애를 겪으셨을 것 같은데 어떻게 하셨나요?", False),
+    ("캐시를 쓰셨는데, 만약 지울 때 느려진다면 어떻게 하시겠어요?", True),
+])
+def test_하지_않은_일을_짐작하는_질문은_쓰지_않는다(text, usable):
+    assert Service._usable(text, {"question": "질문", "key_points": ["비동기 삭제"]}, "") is usable
+
+
+@pytest.mark.parametrize(("text", "usable"), [
+    ("데이터 신선도는 어떻게 관리하나요?", False),  # 채점 기준의 한 단어만 나와도 정답이 드러난다
+    ("Unlink를 아시나요?", False),
+    ("전역 상태를 직접 관리하면 무엇을 처리하나요?", True),
+    ("캐시를 쓰셨네요. 만료는 어떻게 정하나요?", True),  # 두 글자 단어는 흔해서 보지 않는다
+    ("스케줄러를 만드셨네요. 무엇을 처리하나요?", True),  # 자료에 있던 말
+])
+def test_채점_기준의_용어가_새로_나오면_쓰지_않는다(text, usable):
+    original = {"question": "질문", "key_points": ["신선도와 재검증", "UNLINK 사용", "만료 시간", "스케줄러 분리"]}
+    assert Service._usable(text, original, "스케줄러를 만들었습니다.") is usable
+
+
+# ---- 후보 고르기
+def choose(monkeypatch, *ids):
+    """후보 [1, 9], [2, 9]인 두 자리에서 Gemini가 ids를 골랐을 때 나오는 질문"""
+    def question(id):
+        return {"id": id, "question": f"원래 질문 {id}", "key_points": ["기준"]}
+
+    keyword = found("JPA", "JPA", "JPA")
+    reply(monkeypatch, generated("새 질문 A", "새 질문 B", ids=ids), *checks({}, {}))
+    picked = [(keyword, [question(1), question(9)]), (keyword, [question(2), question(9)])]
+    return [(q.question_id, q.text) for q in asyncio.run(Service.write_questions(picked))]
+
+
+def test_고른_후보와_새_질문을_쓴다(monkeypatch):
+    assert choose(monkeypatch, 9, 2) == [(9, "새 질문 A"), (2, "새 질문 B")]
+
+
+@pytest.mark.parametrize("id", [0, 2, 77])
+def test_후보에_없는_질문을_고르면_가장_가까운_질문을_그대로_쓴다(monkeypatch, id):
+    assert choose(monkeypatch, id, 2) == [(1, "원래 질문 1"), (2, "새 질문 B")]
+
+
+def test_같은_질문을_두_번_고르면_뒤쪽은_가장_가까운_질문을_쓴다(monkeypatch):
+    assert choose(monkeypatch, 9, 9) == [(9, "새 질문 A"), (2, "원래 질문 2")]
 
 
 # ---- 질문 API
@@ -98,8 +172,9 @@ def prepare_questions(monkeypatch, sources=SOURCES):
     monkeypatch.setattr(Repository, "load_sources", lambda ids: sources)
     monkeypatch.setattr(Repository, "load_technologies", lambda: TECHNOLOGIES)
     monkeypatch.setattr(Repository, "load_posting_text", lambda *args: "")
-    monkeypatch.setattr(Service, "pick_questions", lambda groups, count: [
-        (keywords[0], {"id": index, "question": f"원래 질문 {index}", "key_points": ["즉시 로딩"]})
+    monkeypatch.setattr(Repository, "load_recent_question_ids", lambda *args: set())
+    monkeypatch.setattr(Service, "pick_questions", lambda groups, count, recent: [
+        (keywords[0], [{"id": index, "question": f"원래 질문 {index}", "key_points": ["즉시 로딩"]}])
         for index, keywords in enumerate(groups.values(), 1)])
 
 
@@ -114,10 +189,28 @@ FOUND = {"items": [
 ]}
 
 
-def test_자료에_맞게_바꾸고_답을_알려_주면_원래_질문을_쓴다(monkeypatch):
+def generated(*texts, ids=(1, 2)):
+    return {"items": [
+        {"index": index, "reason": "이유", "question_id": id, "question": text}
+        for index, (text, id) in enumerate(zip(texts, ids))]}
+
+
+def checks(*items):
+    """질문 확인에서 받는 두 답(기준과 맞는지, 정답을 알려 주는지). 항목마다 바꿀 값만 넣는다."""
+    items = [{"matches": True, "grounded": True, "told": False, "closest": "", **item} for item in items]
+    return (
+        {"items": [{"index": index, "experience": "", "grounded": item["grounded"], "matches": item["matches"]}
+                   for index, item in enumerate(items)]},
+        {"items": [{"index": index, "added": "", "points": [{"point": "즉시 로딩", "closest": item["closest"], "told": item["told"]}]}
+                   for index, item in enumerate(items)]},
+    )
+
+
+def test_새로_만든_질문을_쓰고_답을_알려_주면_준비된_질문을_쓴다(monkeypatch):
     prepare_questions(monkeypatch)
-    reply(monkeypatch, FOUND, {"items": [
-        {"index": 0, "question": "JPA를 쓰셨는데 이유가 무엇인가요?"}, {"index": 1, "question": "즉시  로딩을 아시나요?"}]})
+    # 채점 기준이 그대로 적힌 두 번째 질문은 확인을 통과했다고 답해도 쓰지 않는다.
+    reply(monkeypatch, FOUND, generated("JPA를 쓰셨는데 이유가 무엇인가요?", "즉시  로딩을 아시나요?"),
+          *checks({}, {}))
     body = ask().json()
     assert body["questions"] == [
         {"question_id": 1, "text": "JPA를 쓰셨는데 이유가 무엇인가요?"}, {"question_id": 2, "text": "원래 질문 2"}]
@@ -125,9 +218,47 @@ def test_자료에_맞게_바꾸고_답을_알려_주면_원래_질문을_쓴다
     assert body["notice"] is None
 
 
-def test_질문을_바꾸지_못해도_원래_질문으로_진행한다(monkeypatch):
+@pytest.mark.parametrize("problem", [
+    {"matches": False}, {"grounded": False}, {"told": True}, {"told": True, "closest": "새 질문"}])
+def test_확인을_통과하지_못한_질문은_준비된_질문으로_바꾼다(monkeypatch, problem):
+    prepare_questions(monkeypatch)
+    reply(monkeypatch, FOUND, generated("새 질문 1", "새 질문 2"), *checks({}, problem))
+    assert [q["text"] for q in ask().json()["questions"]] == ["새 질문 1", "원래 질문 2"]
+
+
+@pytest.mark.parametrize("missing", [0, 1])
+def test_확인_결과에서_빠진_질문은_쓰지_않는다(monkeypatch, missing):
+    prepare_questions(monkeypatch)
+    results = checks({}, {})
+    results[missing]["items"].pop()
+    reply(monkeypatch, FOUND, generated("새 질문 1", "새 질문 2"), *results)
+    assert [q["text"] for q in ask().json()["questions"]] == ["새 질문 1", "원래 질문 2"]
+
+
+def test_채점_기준을_모두_확인하지_않은_질문은_쓰지_않는다(monkeypatch):
+    prepare_questions(monkeypatch)
+    matched, leaks = checks({}, {})
+    leaks["items"][1]["points"] = []
+    reply(monkeypatch, FOUND, generated("새 질문 1", "새 질문 2"), matched, leaks)
+    assert [q["text"] for q in ask().json()["questions"]] == ["새 질문 1", "원래 질문 2"]
+
+
+def test_원래_질문에_있던_말은_정답_노출로_보지_않는다(monkeypatch):
+    prepare_questions(monkeypatch)
+    reply(monkeypatch, FOUND, generated("새 질문 1", "그렇다면 원래 질문 2"),
+          *checks({}, {"told": True, "closest": "원래  질문 2"}))
+    assert [q["text"] for q in ask().json()["questions"]] == ["새 질문 1", "그렇다면 원래 질문 2"]
+
+
+@pytest.mark.parametrize("answers", [
+    [GeminiError("만들기 실패")],
+    [generated("새 질문 1"), GeminiError("확인 실패"), checks({})[1]],
+    [generated("새 질문 1"), checks({})[0], GeminiError("확인 실패")],
+    [generated("")],  # 쓸 수 있는 질문이 없으면 확인을 부르지 않는다
+])
+def test_질문을_만들거나_확인하지_못해도_준비된_질문으로_진행한다(monkeypatch, answers):
     prepare_questions(monkeypatch, {**SOURCES, "COVER_LETTER": ""})
-    reply(monkeypatch, FOUND, GeminiError("실패"))
+    reply(monkeypatch, FOUND, *answers)
     body = ask().json()
     assert [q["text"] for q in body["questions"]] == ["원래 질문 1"]
     assert "자기소개서를 찾지 못해" in body["notice"]

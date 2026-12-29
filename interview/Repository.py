@@ -105,6 +105,33 @@ def find_questions(technology: str, vector) -> list[dict]:
     return [{"id": row[0], "question": row[1], "key_points": row[2]} for row in rows]
 
 
+# 자료 주인이 최근 면접에서 받은 질문. 다시 면접할 때 같은 질문이 나오지 않게 뒤로 미룰 때 쓴다.
+def load_recent_question_ids(version_ids: list[int], interviews: int) -> set[int]:
+    with psycopg.connect(DATABASE_URL) as conn:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT t.question_id
+            FROM mock_interview_turns AS t
+            JOIN (
+                SELECT i.id
+                FROM mock_interviews AS i
+                JOIN applications AS a ON a.id = i.application_id
+                WHERE a.user_id IN (
+                    SELECT d.user_id
+                    FROM document_versions AS v
+                    JOIN documents AS d ON d.id = v.document_id
+                    WHERE v.id = ANY(%s)
+                )
+                AND EXISTS (SELECT 1 FROM mock_interview_turns AS asked WHERE asked.mock_interview_id = i.id)
+                ORDER BY i.id DESC
+                LIMIT %s
+            ) AS recent ON recent.id = t.mock_interview_id
+            """,
+            (version_ids, interviews),
+        ).fetchall()
+    return {row[0] for row in rows}
+
+
 # 같은 code가 있으면 내용을 바꾼다. id는 그대로라 지난 면접 기록이 끊기지 않는다.
 def save_questions(rows: list[dict]) -> None:
     with psycopg.connect(DATABASE_URL) as conn:

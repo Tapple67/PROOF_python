@@ -42,7 +42,7 @@ class Transcription(BaseModel):
     text: str
 
 
-# 자기소개서와 포트폴리오의 기술에 맞는 질문을 고르고 자료에 맞게 바꾼다.
+# 자기소개서와 포트폴리오의 기술에 맞는 질문을 찾고, 그 질문을 바탕으로 자료에 맞는 질문을 만든다.
 @router.post("/questions", response_model=Service.Questions)
 async def questions(req: QuestionsRequest) -> Service.Questions:
     try:

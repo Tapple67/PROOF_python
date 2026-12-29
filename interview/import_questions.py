@@ -34,6 +34,11 @@ def to_row(item: dict) -> dict:
     }
 
 
+# 유사도 검사에 쓰는 글. 질문에 채점 기준까지 넣어 자료 문장과 가까운 주제를 더 잘 찾게 한다.
+def embedding_text(row: dict) -> str:
+    return f"{row['category']}: {row['question']} {', '.join(row['key_points'])}"
+
+
 def load_rows(path: Path) -> list[dict]:
     rows = [to_row(item) for item in json.loads(path.read_text(encoding="utf-8-sig"))]
     if len({row["code"] for row in rows}) != len(rows):
@@ -57,7 +62,7 @@ def main() -> None:
 
     for start in range(0, len(rows), BATCH_SIZE):
         batch = rows[start : start + BATCH_SIZE]
-        vectors = model.encode_document([f"{row['category']}: {row['question']}" for row in batch])
+        vectors = model.encode_document([embedding_text(row) for row in batch])
         Repository.save_questions([{**row, "embedding": vector} for row, vector in zip(batch, vectors)])
         print(f"{min(start + BATCH_SIZE, len(rows))}/{len(rows)}")
     print("등록을 마쳤어요.")
