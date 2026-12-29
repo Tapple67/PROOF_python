@@ -7,21 +7,26 @@ import asyncio
 import json
 import logging
 import re
+import time
 from typing import Literal
 
 from pydantic import BaseModel
 
-from core.gemini import GeminiError, generate_parsed
+from core.gemini import MIN_CALL_TIMEOUT, GeminiError, generate_parsed
 from interview import Repository
 
 logger = logging.getLogger(__name__)
 
 # Gemini 3는 temperature를 기본값 1.0으로 두는 것을 권장한다.
 TEMPERATURE = 1.0
-# 질문 생성은 Gemini를 세 단계로 부른다(키워드 추출, 질문 만들기, 질문 확인). 합쳐서 Spring의 대기 시간 120초보다 짧아야 한다.
-EXTRACT_TIMEOUT = 60
-GENERATE_TIMEOUT = 30
-CHECK_TIMEOUT = 20
+# 질문 준비는 다시 만드는 것까지 합쳐 60초 안에 끝낸다. 5초는 DB 조회와 응답에 남겨 둔다.
+QUESTIONS_TIMEOUT = 55
+# 단계마다 쓰는 최대 시간(초). 뒤의 두 단계는 남은 시간이 더 짧으면 그만큼만 쓴다.
+EXTRACT_TIMEOUT = 35
+GENERATE_TIMEOUT = 20
+CHECK_TIMEOUT = 15
+# 한 모델이 붐비면 오래 기다리지 않고 다음 모델로 넘어간다.
+QUESTIONS_ATTEMPTS = 2
 
 SOURCE_MAX = 60_000  # 자료 하나에서 읽는 최대 글자 수
 SENTENCE_MAX = 500
@@ -140,6 +145,7 @@ class LeakPoint(BaseModel):
 class LeakCheck(BaseModel):
     index: int
     added: str
+    explains: bool
     points: list[LeakPoint]
 
 
@@ -235,6 +241,7 @@ async def extract_keywords(sources: dict[str, str], technologies: list[str]) -> 
         f"{EXTRACT_PROMPT}\n[기술 목록]\n{', '.join(technologies)}\n\n{documents}",
         schema=FoundKeywords,
         temperature=TEMPERATURE,
+        attempts=QUESTIONS_ATTEMPTS,
         timeout=EXTRACT_TIMEOUT,
     )
     return clean_keywords(found.items, sources, technologies)
@@ -341,6 +348,8 @@ question은 base를 바꿔 쓴 질문이고, key_points는 지원자가 스스�
 
 - added: question을 base와 비교해서 새로 붙은 원인이나 방법을 옮겨. "~해서", "~하지 않아", "~하기 때문에", "~하도록"처럼 덧붙인 말을 잘 봐.
   지원자의 경험 소개와 증상, 상황 설명은 빼고, 없으면 빈 문자열.
+- explains: added가 base에 없던 원인("~해서", "~하지 않아")이나 해결 방법("~를 써서", "~하게 해서")을 알려 주면 true.
+  key_points와 표현이 달라도 true. 상황, 조건("~해야 한다면"), 증상만 말했거나 base에 있던 내용을 바꿔 말한 것이거나 added가 비었으면 false.
 - point: 확인하는 key_point 그대로.
 - closest: question에서 그 point와 뜻이 가장 가까운 부분을 글자 그대로 옮겨. 없으면 빈 문자열.
 - told: closest가 point의 원인, 방법, 뜻을 이미 말해 버려서 지원자가 그 말을 따라 하기만 해도 point를 맞히게 되면 true.
@@ -348,8 +357,8 @@ question은 base를 바꿔 쓴 질문이고, key_points는 지원자가 스스�
   base에도 있는 내용이거나, 증상과 상황만 말하고 원인이나 방법은 지원자에게 묻고 있으면 false.
 
 예: base "빌드가 자꾸 실패합니다. 어떻게 하나요?", key_points ["디스크 정리", "보관 개수 제한"]
-- question "배포가 멈출 만큼 빌드가 실패한다면 어떻게 하시겠어요?" → 둘 다 false (증상만 말함)
-- question "쌓인 파일이 공간을 다 써서 빌드가 실패한다면 어떻게 하시겠어요?" → "디스크 정리"는 true (원인을 알려 줌)
+- question "배포가 멈출 만큼 빌드가 실패한다면 어떻게 하시겠어요?" → explains와 told 모두 false (증상만 말함)
+- question "쌓인 파일이 공간을 다 써서 빌드가 실패한다면 어떻게 하시겠어요?" → explains는 true, "디스크 정리"의 told도 true (원인을 알려 줌)
 """
 
 
@@ -374,7 +383,9 @@ def _usable(text: str, original: dict, sentence: str) -> bool:
 
 # 후보 중 자료 문장에 가장 맞는 질문을 고르고, 그 질문과 채점 기준으로 새 질문을 만든다.
 # 새 질문을 쓸 수 없으면 글을 비워서 돌려준다.
-async def generate_questions(picked: list[tuple[FoundKeyword, list[dict]]]) -> list[tuple[FoundKeyword, dict, str]]:
+async def generate_questions(
+    picked: list[tuple[FoundKeyword, list[dict]]], timeout: float
+) -> list[tuple[FoundKeyword, dict, str]]:
     rows = [
         {
             "index": index,
@@ -391,7 +402,8 @@ async def generate_questions(picked: list[tuple[FoundKeyword, list[dict]]]) -> l
         f"{GENERATE_PROMPT}\n[항목]\n{json.dumps(rows, ensure_ascii=False)}",
         schema=GeneratedQuestions,
         temperature=TEMPERATURE,
-        timeout=GENERATE_TIMEOUT,
+        attempts=QUESTIONS_ATTEMPTS,
+        timeout=timeout,
     )
     by_index = {item.index: item for item in generated.items}
     used: set[int] = set()
@@ -407,8 +419,9 @@ async def generate_questions(picked: list[tuple[FoundKeyword, list[dict]]]) -> l
 
 
 # 답변은 준비된 채점 기준으로 채점하므로, 새 질문이 그 기준과 맞는지와 정답을 알려 주는지 확인하고 통과한 번호를 돌려준다.
-# 한 번에 물으면 정답 노출을 자주 놓쳐서 따로 묻는다. 동시에 보내므로 기다리는 시간은 거의 같다.
-async def check_questions(written: list[tuple[FoundKeyword, dict, str]]) -> set[int]:
+# 한 번에 물으면 정답 노출을 자주 놓쳐서 따로 묻고, 답이 매번 조금씩 달라서 두 번 물어 모두 통과해야 쓴다.
+# 동시에 보내므로 기다리는 시간은 거의 같다.
+async def check_questions(written: list[tuple[FoundKeyword, dict, str]], timeout: float) -> set[int]:
     rows = {
         index: {
             "index": index,
@@ -422,35 +435,60 @@ async def check_questions(written: list[tuple[FoundKeyword, dict, str]]) -> set[
     if not rows:
         return set()
     data = f"\n[항목]\n{json.dumps(list(rows.values()), ensure_ascii=False)}"
-    checked, leaks = await asyncio.gather(
-        generate_parsed(CHECK_PROMPT + data, schema=CheckedQuestions, temperature=TEMPERATURE, timeout=CHECK_TIMEOUT),
-        generate_parsed(LEAK_PROMPT + data, schema=LeakChecks, temperature=TEMPERATURE, timeout=CHECK_TIMEOUT),
+    options = {"temperature": TEMPERATURE, "attempts": QUESTIONS_ATTEMPTS, "timeout": timeout}
+    checked, *leaks = await asyncio.gather(
+        generate_parsed(CHECK_PROMPT + data, schema=CheckedQuestions, **options),
+        generate_parsed(LEAK_PROMPT + data, schema=LeakChecks, **options),
+        generate_parsed(LEAK_PROMPT + data, schema=LeakChecks, **options),
     )
-    matched = {item.index for item in checked.items if item.matches and item.grounded}
-    hidden = {item.index for item in leaks.items if item.index in rows and _hides_answer(item, rows[item.index])}
-    return matched & hidden
+    passed = {item.index for item in checked.items if item.matches and item.grounded}
+    for leak in leaks:
+        passed &= {item.index for item in leak.items if item.index in rows and _hides_answer(item, rows[item.index])}
+    return passed
 
 
-# 채점 기준을 빠짐없이 확인했고 새 질문이 알려 준 것이 없을 때만 통과다. 원래 질문에도 있던 말은 괜찮다.
+# 채점 기준을 빠짐없이 확인했고 새 질문이 원인이나 방법, 채점 기준을 알려 주지 않을 때만 통과다. 원래 질문에도 있던 말은 괜찮다.
 def _hides_answer(item: LeakCheck, row: dict) -> bool:
     base = _compact(row["base"])
-    return len(item.points) >= len(row["key_points"]) and not any(
+    return not item.explains and len(item.points) >= len(row["key_points"]) and not any(
         point.told and not (point.closest.strip() and _compact(point.closest) in base) for point in item.points
     )
 
 
-# 새로 만든 질문이 확인을 통과하면 쓰고, 아니면 고른 질문을 그대로 쓴다.
-async def write_questions(picked: list[tuple[FoundKeyword, list[dict]]]) -> list[PickedQuestion]:
+# 새로 만든 질문이 확인을 통과하면 쓰고, 아니면 한 번 더 만든다. 그래도 안 되면 고른 질문을 그대로 쓴다.
+async def write_questions(picked: list[tuple[FoundKeyword, list[dict]]], deadline: float) -> list[PickedQuestion]:
     # 고르지 못하면 자료 문장과 가장 가까운 질문을 쓴다.
     written = [(keyword, candidates[0], "") for keyword, candidates in picked]
     passed: set[int] = set()
-    try:
-        written = await generate_questions(picked)
-        passed = await check_questions(written)
-        logger.info("면접 질문 %d개 중 %d개를 새로 만든 질문으로 냅니다.", len(written), len(passed))
-    except GeminiError as error:
-        # 만들거나 확인하지 못해도 준비된 질문으로 면접은 할 수 있다.
-        logger.warning("면접 질문을 새로 만들지 못해 준비된 질문을 씁니다: %s", error)
+    unchecked: set[int] = set()  # 만들었지만 확인하지 못한 질문. 다시 만들지 않고 확인만 다시 한다.
+    for _ in range(2):
+        remake = [index for index in range(len(picked)) if index not in passed | unchecked]
+        left = deadline - time.monotonic()
+        if len(passed) == len(picked) or left < MIN_CALL_TIMEOUT * (2 if remake else 1):
+            break
+        try:
+            if remake:
+                # 그대로 두는 질문과 겹치지 않게 후보에서 뺀다. 첫 번째 후보는 다른 자리와 겹치지 않아 항상 남는다.
+                kept = {written[index][1]["id"] for index in passed | unchecked}
+                again = [(picked[i][0], [q for q in picked[i][1] if q["id"] not in kept]) for i in remake]
+                # 확인할 시간은 남겨 둔다.
+                timeout = min(GENERATE_TIMEOUT, left - MIN_CALL_TIMEOUT)
+                for index, item in zip(remake, await generate_questions(again, timeout)):
+                    written[index] = item
+        except GeminiError as error:
+            logger.warning("면접 질문을 새로 만들지 못했어요: %s", error)
+        # 이미 통과한 질문은 빼고 확인한다.
+        targets = [(k, q, "" if index in passed else text) for index, (k, q, text) in enumerate(written)]
+        unchecked = {index for index, (_, _, text) in enumerate(targets) if text}
+        try:
+            passed |= await check_questions(targets, min(CHECK_TIMEOUT, deadline - time.monotonic()))
+            unchecked = set()
+            # 떨어진 질문은 지워서, 다시 만들지 못했을 때 또 확인받아 나가지 않게 한다.
+            written = [(k, q, text if index in passed else "") for index, (k, q, text) in enumerate(written)]
+        except GeminiError as error:
+            logger.warning("새로 만든 면접 질문을 확인하지 못했어요: %s", error)
+    # 만들거나 확인하지 못해도 준비된 질문으로 면접은 할 수 있다.
+    logger.info("면접 질문 %d개 중 %d개를 새로 만든 질문으로 냅니다.", len(written), len(passed))
 
     return [
         PickedQuestion(question_id=question["id"], text=text if index in passed else question["question"])
@@ -467,6 +505,7 @@ def _notice(sources: dict[str, str]) -> str | None:
 
 
 async def create_questions(version_ids: list[int], posting_id: int, posting_version: int, count: int) -> Questions:
+    deadline = time.monotonic() + QUESTIONS_TIMEOUT
     sources = await asyncio.to_thread(Repository.load_sources, version_ids)
     if not any(sources.values()):
         raise TextMissing("제출한 자료에서 자기소개서나 포트폴리오 내용을 찾지 못했어요.")
@@ -483,7 +522,7 @@ async def create_questions(version_ids: list[int], posting_id: int, posting_vers
     picked = await asyncio.to_thread(pick_questions, group_by_technology(keywords, posting), count, recent)
     return Questions(
         keywords=[Keyword(keyword=k.keyword, source=k.source, sentence=k.sentence) for k in keywords],
-        questions=await write_questions(picked),
+        questions=await write_questions(picked, deadline),
         notice=_notice(sources),
     )
 

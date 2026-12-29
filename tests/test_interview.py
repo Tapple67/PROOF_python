@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -35,16 +36,17 @@ def judged(index, verdict, quote="", note="설명"):
 
 
 def reply(monkeypatch, *answers):
-    """Gemini가 차례로 돌려줄 답. 예외를 넣으면 실패한 것으로 본다."""
+    """Gemini가 차례로 돌려줄 답. 예외를 넣거나 답이 모자라면 실패한 것으로 본다. 남은 답을 돌려준다."""
     remaining = list(answers)
 
     async def fake(contents, *, schema, **kwargs):
-        answer = remaining.pop(0)
+        answer = remaining.pop(0) if remaining else GeminiError("답이 없음")
         if isinstance(answer, Exception):
             raise answer
         return schema.model_validate(answer)
 
     monkeypatch.setattr(Service, "generate_parsed", fake)
+    return remaining
 
 
 # ---- 등록
@@ -151,7 +153,7 @@ def choose(monkeypatch, *ids):
     keyword = found("JPA", "JPA", "JPA")
     reply(monkeypatch, generated("새 질문 A", "새 질문 B", ids=ids), *checks({}, {}))
     picked = [(keyword, [question(1), question(9)]), (keyword, [question(2), question(9)])]
-    return [(q.question_id, q.text) for q in asyncio.run(Service.write_questions(picked))]
+    return [(q.question_id, q.text) for q in asyncio.run(Service.write_questions(picked, time.monotonic() + 100))]
 
 
 def test_고른_후보와_새_질문을_쓴다(monkeypatch):
@@ -196,13 +198,19 @@ def generated(*texts, ids=(1, 2)):
 
 
 def checks(*items):
-    """질문 확인에서 받는 두 답(기준과 맞는지, 정답을 알려 주는지). 항목마다 바꿀 값만 넣는다."""
-    items = [{"matches": True, "grounded": True, "told": False, "closest": "", **item} for item in items]
+    """질문 확인에서 받는 세 답(기준과 맞는지, 정답을 알려 주는지 두 번). 항목마다 바꿀 값만 넣는다."""
+    items = [{"matches": True, "grounded": True, "told": False, "explains": False, "closest": "", **item} for item in items]
+    def leaks():
+        return {"items": [
+            {"index": index, "added": "", "explains": item["explains"],
+             "points": [{"point": "즉시 로딩", "closest": item["closest"], "told": item["told"]}]}
+            for index, item in enumerate(items)]}
+
     return (
         {"items": [{"index": index, "experience": "", "grounded": item["grounded"], "matches": item["matches"]}
                    for index, item in enumerate(items)]},
-        {"items": [{"index": index, "added": "", "points": [{"point": "즉시 로딩", "closest": item["closest"], "told": item["told"]}]}
-                   for index, item in enumerate(items)]},
+        leaks(),
+        leaks(),
     )
 
 
@@ -219,14 +227,14 @@ def test_새로_만든_질문을_쓰고_답을_알려_주면_준비된_질문을
 
 
 @pytest.mark.parametrize("problem", [
-    {"matches": False}, {"grounded": False}, {"told": True}, {"told": True, "closest": "새 질문"}])
+    {"matches": False}, {"grounded": False}, {"told": True}, {"told": True, "closest": "새 질문"}, {"explains": True}])
 def test_확인을_통과하지_못한_질문은_준비된_질문으로_바꾼다(monkeypatch, problem):
     prepare_questions(monkeypatch)
     reply(monkeypatch, FOUND, generated("새 질문 1", "새 질문 2"), *checks({}, problem))
     assert [q["text"] for q in ask().json()["questions"]] == ["새 질문 1", "원래 질문 2"]
 
 
-@pytest.mark.parametrize("missing", [0, 1])
+@pytest.mark.parametrize("missing", [0, 1, 2])
 def test_확인_결과에서_빠진_질문은_쓰지_않는다(monkeypatch, missing):
     prepare_questions(monkeypatch)
     results = checks({}, {})
@@ -235,12 +243,81 @@ def test_확인_결과에서_빠진_질문은_쓰지_않는다(monkeypatch, miss
     assert [q["text"] for q in ask().json()["questions"]] == ["새 질문 1", "원래 질문 2"]
 
 
-def test_채점_기준을_모두_확인하지_않은_질문은_쓰지_않는다(monkeypatch):
+@pytest.mark.parametrize("turn", [1, 2])
+def test_채점_기준을_모두_확인하지_않은_질문은_쓰지_않는다(monkeypatch, turn):
     prepare_questions(monkeypatch)
-    matched, leaks = checks({}, {})
-    leaks["items"][1]["points"] = []
-    reply(monkeypatch, FOUND, generated("새 질문 1", "새 질문 2"), matched, leaks)
+    results = checks({}, {})
+    results[turn]["items"][1]["points"] = []
+    reply(monkeypatch, FOUND, generated("새 질문 1", "새 질문 2"), *results)
     assert [q["text"] for q in ask().json()["questions"]] == ["새 질문 1", "원래 질문 2"]
+
+
+@pytest.mark.parametrize("turn", [1, 2])
+def test_정답_노출을_한_번이라도_찾으면_쓰지_않는다(monkeypatch, turn):
+    prepare_questions(monkeypatch)
+    results = checks({}, {})
+    results[turn]["items"][1]["points"][0]["told"] = True
+    reply(monkeypatch, FOUND, generated("새 질문 1", "새 질문 2"), *results)
+    assert [q["text"] for q in ask().json()["questions"]] == ["새 질문 1", "원래 질문 2"]
+
+
+def test_통과하지_못한_질문만_한_번_더_만든다(monkeypatch):
+    prepare_questions(monkeypatch)
+    retried = checks({}, {})
+    for result in retried:
+        result["items"].pop(0)  # 이미 통과한 첫 번째 질문은 다시 묻지 않는다
+    left = reply(monkeypatch, FOUND, generated("새 질문 1", "새 질문 2"), *checks({}, {"told": True}),
+                 generated("다시 만든 질문", ids=(2,)), *retried)
+    assert [q["text"] for q in ask().json()["questions"]] == ["새 질문 1", "다시 만든 질문"]
+    assert not left
+
+
+def test_떨어진_질문은_다시_만들지_못하면_확인을_또_받지_않는다(monkeypatch):
+    prepare_questions(monkeypatch)
+    left = reply(monkeypatch, FOUND, generated("새 질문 1", "새 질문 2"), *checks({}, {"told": True}),
+                 GeminiError("만들기 실패"), *checks({}, {}))
+    assert [q["text"] for q in ask().json()["questions"]] == ["새 질문 1", "원래 질문 2"]
+    assert len(left) == 3
+
+
+def test_확인만_실패하면_만든_질문을_두고_확인만_다시_한다(monkeypatch):
+    prepare_questions(monkeypatch)
+    left = reply(monkeypatch, FOUND, generated("새 질문 1", "새 질문 2"), *[GeminiError("확인 실패")] * 3,
+                 *checks({}, {}))
+    assert [q["text"] for q in ask().json()["questions"]] == ["새 질문 1", "새 질문 2"]
+    assert not left
+
+
+def test_다시_만들_때_이미_쓰는_질문은_고르지_않는다(monkeypatch):
+    def question(id):
+        return {"id": id, "question": f"원래 질문 {id}", "key_points": ["기준"]}
+
+    keyword = found("JPA", "JPA", "JPA")
+    reply(monkeypatch, generated("새 질문 A", "새 질문 B", ids=(9, 2)), *checks({}, {"matches": False}),
+          generated("다시 만든 질문", ids=(9,)))
+    picked = [(keyword, [question(1), question(9)]), (keyword, [question(2), question(9)])]
+    result = asyncio.run(Service.write_questions(picked, time.monotonic() + 100))
+    assert [(q.question_id, q.text) for q in result] == [(9, "새 질문 A"), (2, "원래 질문 2")]
+
+
+def test_시간이_모자라면_다시_만들지_않는다(monkeypatch):
+    prepare_questions(monkeypatch)
+    clock = iter(range(0, 1000, 22))  # 시간을 볼 때마다 22초씩 지난 것으로 한다
+    monkeypatch.setattr(Service, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    timeouts = []
+    left = reply(monkeypatch, FOUND, generated("새 질문 1", "새 질문 2"), *checks({}, {"told": True}),
+                 generated("다시 만든 질문", ids=(2,)))
+    answer = Service.generate_parsed
+
+    async def record(*args, timeout, **kwargs):
+        timeouts.append(timeout)
+        return await answer(*args, **kwargs)
+
+    monkeypatch.setattr(Service, "generate_parsed", record)
+    assert [q["text"] for q in ask().json()["questions"]] == ["새 질문 1", "원래 질문 2"]
+    assert len(left) == 1
+    # 질문 확인은 남은 시간(11초)까지만 기다린다.
+    assert timeouts == [Service.EXTRACT_TIMEOUT, Service.GENERATE_TIMEOUT, 11, 11, 11]
 
 
 def test_원래_질문에_있던_말은_정답_노출로_보지_않는다(monkeypatch):
